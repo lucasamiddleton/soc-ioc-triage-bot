@@ -1,3 +1,10 @@
+"""SOC IOC Triage Bot CLI.
+
+Enriches an IPv4 Indicator of Compromise (IOC) using VirusTotal (v3) and
+AbuseIPDB (v2), computes a standardized verdict (CLEAN, SUSPICIOUS, or
+MALICIOUS), and outputs a Markdown report to stdout and optionally to disk.
+"""
+
 import argparse
 import os
 import sys
@@ -5,6 +12,7 @@ from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
 
+# Load API credentials from a local .env file (ignored by Git) into the environment.
 load_dotenv()
 
 VT_API_KEY = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
@@ -12,13 +20,25 @@ ABUSE_API_KEY = os.getenv("ABUSEIPDB_API_KEY", "").strip()
 
 
 def query_virustotal_ip(ip: str) -> dict:
+    """Query VirusTotal API v3 for IPv4 reputation and ownership metadata.
+
+    Args:
+        ip: Target IPv4 address to look up.
+
+    Returns:
+        A dictionary containing detection counts, country, and ASN owner, or an
+        ``error`` key if the API key is missing or the request fails.
+    """
     if not VT_API_KEY:
         return {"error": "Missing VIRUSTOTAL_API_KEY"}
+
     url = f"https://www.virustotal.com/api/v3/ip_addresses/{ip}"
     headers = {"x-apikey": VT_API_KEY}
     resp = requests.get(url, headers=headers, timeout=15)
+
     if resp.status_code != 200:
         return {"error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
+
     attrs = resp.json().get("data", {}).get("attributes", {})
     stats = attrs.get("last_analysis_stats", {})
     return {
@@ -31,14 +51,26 @@ def query_virustotal_ip(ip: str) -> dict:
 
 
 def query_abuseipdb(ip: str) -> dict:
+    """Query AbuseIPDB API v2 for 90-day abuse history and ISP metadata.
+
+    Args:
+        ip: Target IPv4 address to look up.
+
+    Returns:
+        A dictionary containing the abuse confidence score, report count, country
+        code, and ISP, or an ``error`` key if unavailable.
+    """
     if not ABUSE_API_KEY:
         return {"error": "Missing ABUSEIPDB_API_KEY"}
+
     url = "https://api.abuseipdb.com/api/v2/check"
     headers = {"Key": ABUSE_API_KEY, "Accept": "application/json"}
     params = {"ipAddress": ip, "maxAgeInDays": "90"}
     resp = requests.get(url, headers=headers, params=params, timeout=15)
+
     if resp.status_code != 200:
         return {"error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
+
     data = resp.json().get("data", {})
     return {
         "abuse_confidence_score": data.get("abuseConfidenceScore", 0),
@@ -49,6 +81,19 @@ def query_abuseipdb(ip: str) -> dict:
 
 
 def score_verdict(vt: dict, abuse: dict) -> str:
+    """Classify an IP into a triage verdict based on enrichment thresholds.
+
+    Errored sources default their numeric indicators to 0 so a single feed
+    outage does not crash the CLI, though analysts should still inspect the
+    report for error notes.
+
+    Args:
+        vt: Result dictionary from ``query_virustotal_ip``.
+        abuse: Result dictionary from ``query_abuseipdb``.
+
+    Returns:
+        One of ``"MALICIOUS"``, ``"SUSPICIOUS"``, or ``"CLEAN"``.
+    """
     vt_mal = vt.get("malicious", 0) if "error" not in vt else 0
     vt_sus = vt.get("suspicious", 0) if "error" not in vt else 0
     abuse_score = abuse.get("abuse_confidence_score", 0) if "error" not in abuse else 0
@@ -61,6 +106,17 @@ def score_verdict(vt: dict, abuse: dict) -> str:
 
 
 def build_report(ip: str, vt: dict, abuse: dict, verdict: str) -> str:
+    """Render a ticket-ready Markdown triage report for an IP lookup.
+
+    Args:
+        ip: Target IPv4 address that was triaged.
+        vt: Result dictionary from ``query_virustotal_ip``.
+        abuse: Result dictionary from ``query_abuseipdb``.
+        verdict: Final risk verdict from ``score_verdict``.
+
+    Returns:
+        A Markdown-formatted report string ending with a trailing newline.
+    """
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [
         "# SOC IOC Triage Report",
@@ -93,6 +149,7 @@ def build_report(ip: str, vt: dict, abuse: dict, verdict: str) -> str:
 
 
 def main() -> int:
+    """Parse CLI arguments, run enrichment, and print/save the report."""
     parser = argparse.ArgumentParser(description="Enrich an IP IOC using VirusTotal and AbuseIPDB.")
     parser.add_argument("--ip", required=True, help="IPv4 address to triage")
     parser.add_argument("--out", help="Optional path to save Markdown report")
@@ -103,6 +160,7 @@ def main() -> int:
     verdict = score_verdict(vt, abuse)
     report = build_report(args.ip, vt, abuse, verdict)
 
+    # Always display the report in the terminal; optionally persist to disk.
     print(report)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
